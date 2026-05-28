@@ -11,6 +11,7 @@ import (
 // Config is the top-level configuration structure.
 type Config struct {
 	Server          ServerConfig              `json:"server"`
+	Admin           AdminConfig               `json:"admin"`
 	Log             LogConfig                 `json:"log"`
 	Retry           RetryConfig               `json:"retry"`
 	ActiveProviders ActiveProvidersConfig     `json:"activeProviders"`
@@ -23,6 +24,14 @@ type ServerConfig struct {
 	Host          string `json:"host"`
 	OpenaiPort    int    `json:"openaiPort"`
 	AnthropicPort int    `json:"anthropicPort"`
+}
+
+type AdminConfig struct {
+	Enabled              bool   `json:"enabled"`
+	Host                 string `json:"host"`
+	Port                 int    `json:"port"`
+	RecentRequests       int    `json:"recentRequests"`
+	MetricsWindowSeconds int    `json:"metricsWindowSeconds"`
 }
 
 // LogConfig controls log levels for console and file output.
@@ -46,12 +55,14 @@ type ActiveProvidersConfig struct {
 
 // ProviderConfig describes an upstream AI API provider.
 type ProviderConfig struct {
-	Name         string `json:"name"`
-	Protocol     string `json:"protocol"`   // "openai" | "anthropic"
-	BaseURL      string `json:"baseUrl"`
-	APIKey       string `json:"apiKey"`
-	ModelsFile   string `json:"models"`     // optional: custom model list JSON filename
-	OverrideModel string `json:"overrideModel"` // optional: force all requests to use this model name
+	Name                string `json:"name"`
+	Protocol            string `json:"protocol"` // "openai" | "anthropic"
+	BaseURL             string `json:"baseUrl"`
+	APIKey              string `json:"apiKey"`
+	ModelsFile          string `json:"models"`              // optional: custom model list JSON filename
+	OverrideModel       string `json:"overrideModel"`       // optional: force all requests to use this model name
+	MaxConcurrency      int    `json:"maxConcurrency"`      // optional: generation request concurrency, default 1
+	MetadataConcurrency int    `json:"metadataConcurrency"` // optional: metadata/probe request concurrency, default 4
 }
 
 // ConfigDir returns the path to the Encore config directory.
@@ -94,10 +105,11 @@ func Load() (*Config, error) {
 	}
 
 	// Phase 2: unmarshal into struct.
-	var cfg Config
+	cfg := defaultConfig()
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("failed to parse config: %w", err)
 	}
+	applyConfigDefaults(&cfg)
 
 	// Phase 3: semantic validation on parsed values.
 	if errs := validateConfig(&cfg); len(errs) > 0 {
@@ -105,6 +117,33 @@ func Load() (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+func defaultConfig() Config {
+	return Config{
+		Admin: AdminConfig{
+			Enabled:              true,
+			Host:                 "127.0.0.1",
+			Port:                 9092,
+			RecentRequests:       500,
+			MetricsWindowSeconds: 900,
+		},
+	}
+}
+
+func applyConfigDefaults(cfg *Config) {
+	if cfg.Admin.Host == "" {
+		cfg.Admin.Host = "127.0.0.1"
+	}
+	if cfg.Admin.Port == 0 {
+		cfg.Admin.Port = 9092
+	}
+	if cfg.Admin.RecentRequests == 0 {
+		cfg.Admin.RecentRequests = 500
+	}
+	if cfg.Admin.MetricsWindowSeconds == 0 {
+		cfg.Admin.MetricsWindowSeconds = 900
+	}
 }
 
 // validateRawJSON checks that all required fields are present in the raw JSON,
@@ -194,6 +233,24 @@ func validateConfig(cfg *Config) []string {
 		errors = append(errors, "server.openaiPort and server.anthropicPort must be different")
 	}
 
+	if cfg.Admin.Enabled {
+		if cfg.Admin.Host == "" {
+			errors = append(errors, "admin.host cannot be empty")
+		}
+		if cfg.Admin.Port <= 0 || cfg.Admin.Port > 65535 {
+			errors = append(errors, "admin.port must be between 1 and 65535")
+		}
+		if cfg.Admin.Port == cfg.Server.OpenaiPort || cfg.Admin.Port == cfg.Server.AnthropicPort {
+			errors = append(errors, "admin.port must be different from proxy ports")
+		}
+	}
+	if cfg.Admin.RecentRequests < 0 {
+		errors = append(errors, "admin.recentRequests must be zero or positive")
+	}
+	if cfg.Admin.MetricsWindowSeconds < 0 {
+		errors = append(errors, "admin.metricsWindowSeconds must be zero or positive")
+	}
+
 	// log
 	validLevels := map[string]bool{"verbose": true, "debug": true, "info": true, "error": true}
 	if !validLevels[cfg.Log.ConsoleLevel] {
@@ -253,6 +310,12 @@ func validateConfig(cfg *Config) []string {
 		}
 		if p.APIKey == "" {
 			errors = append(errors, fmt.Sprintf("%s.apiKey cannot be empty", prefix))
+		}
+		if p.MaxConcurrency < 0 {
+			errors = append(errors, fmt.Sprintf("%s.maxConcurrency must be zero or positive", prefix))
+		}
+		if p.MetadataConcurrency < 0 {
+			errors = append(errors, fmt.Sprintf("%s.metadataConcurrency must be zero or positive", prefix))
 		}
 	}
 

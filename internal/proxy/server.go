@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -28,15 +30,61 @@ type Server struct {
 	config   *config.Config
 	logger   *logger.Logger
 	client   *http.Client
+	limiter  providerLimiter
+	probes   *probeCache
+	metrics  *metricsStore
 
-	// upstreamMu serializes upstream calls so that at most one request is
-	// in-flight per provider. Upstream rate limits are typically per-minute
-	// quotas, so concurrent retries from multiple clients would compound the
-	// problem. Held across the entire doWithRetry loop — including sleeps
-	// between attempts — and released as soon as a final response is returned
-	// (or, for SSE, as soon as the response headers arrive).
-	upstreamMu sync.Mutex
+	// requestSeq is process-local and only used to make logs for concurrent
+	// requests easy to correlate without pulling in a UUID dependency.
+	requestSeq atomic.Uint64
 }
+
+type requestClass string
+
+const (
+	requestGeneration requestClass = "generation"
+	requestMetadata   requestClass = "metadata"
+)
+
+type providerLimiter struct {
+	generation chan struct{}
+	metadata   chan struct{}
+}
+
+type requestTrace struct {
+	id           string
+	class        requestClass
+	method       string
+	path         string
+	providerName string
+	model        string
+	start        time.Time
+	queueWait    time.Duration
+	upstreamTime time.Duration
+	retries      int
+	maxRetries   int
+	statusCode   int
+	canceled     bool
+	cacheHit     bool
+}
+
+type probeCacheEntry struct {
+	statusCode int
+	expiresAt  time.Time
+}
+
+type probeCache struct {
+	mu         sync.Mutex
+	ttl        time.Duration
+	maxEntries int
+	entries    map[string]probeCacheEntry
+}
+
+const (
+	defaultProbeCacheTTL        = 15 * time.Minute
+	defaultProbeCacheMaxEntries = 256
+	maxProbeCacheBodySize       = 4 * 1024
+)
 
 // NewServer creates a proxy Server bound to a specific upstream provider.
 func NewServer(cfg *config.Config, provider config.ProviderConfig, log *logger.Logger) *Server {
@@ -47,7 +95,9 @@ func NewServer(cfg *config.Config, provider config.ProviderConfig, log *logger.L
 		}).DialContext,
 		TLSHandshakeTimeout: 10 * time.Second,
 		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 32,
 		IdleConnTimeout:     90 * time.Second,
+		ForceAttemptHTTP2:   true,
 	}
 
 	return &Server{
@@ -57,6 +107,9 @@ func NewServer(cfg *config.Config, provider config.ProviderConfig, log *logger.L
 		client: &http.Client{
 			Transport: transport,
 		},
+		limiter: newProviderLimiter(provider),
+		probes:  newProbeCache(defaultProbeCacheTTL, defaultProbeCacheMaxEntries),
+		metrics: newMetricsStore(defaultRecentRequestLimit),
 	}
 }
 
@@ -64,8 +117,10 @@ func NewServer(cfg *config.Config, provider config.ProviderConfig, log *logger.L
 func (s *Server) Start(addr string) error {
 	s.logger.Info("Starting Encore proxy server on %s (%s -> %s)",
 		addr, s.provider.Name, s.provider.BaseURL)
-	s.logger.Info("Retry policy: max %d retries, %dms interval (upstream calls serialized per provider)",
+	s.logger.Info("Retry policy: max %d retries, %dms interval",
 		s.config.Retry.MaxRetries, s.config.Retry.RetryInterval)
+	s.logger.Info("Concurrency policy: generation=%d metadata=%d",
+		cap(s.limiter.generation), cap(s.limiter.metadata))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleRequest)
@@ -94,6 +149,12 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 // proxyWithRetry forwards a request to the upstream provider, automatically
 // retrying on 429 / 502 / 503 / 504 or network errors.
 func (s *Server) proxyWithRetry(w http.ResponseWriter, r *http.Request) {
+	trace := s.newRequestTrace(r)
+	defer func() {
+		s.metrics.record(trace, s.provider.Protocol)
+		s.logRequestSummary(trace)
+	}()
+
 	// Buffer the body so we can replay it on retries.
 	var bodyBytes []byte
 	if r.Body != nil {
@@ -107,29 +168,61 @@ func (s *Server) proxyWithRetry(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.logger.Info("-> %s %s", r.Method, r.URL.Path)
+	s.logger.Info("request_id=%s -> %s %s class=%s provider=%s",
+		trace.id, r.Method, r.URL.Path, trace.class, s.provider.Name)
 
 	// Override model name if configured.
 	bodyBytes = s.overrideModel(bodyBytes)
+	trace.model = extractRequestModel(bodyBytes)
 
 	upstreamURL := buildUpstreamURL(s.provider, r.URL.Path, r.URL.RawQuery)
-	s.logger.Info("   Upstream: %s", upstreamURL)
 	if len(bodyBytes) > 0 {
-		s.logger.Debug("   Request body: %s", truncateBody(bodyBytes, 1024))
+		s.logger.Debug("request_id=%s    Request body: %s", trace.id, truncateBody(bodyBytes, 1024))
 	}
 
 	headers := buildUpstreamHeaders(r.Header, s.provider)
+	maxRetries := s.maxRetriesFor(r)
+	trace.maxRetries = maxRetries
+	cacheKey := s.probeCacheKey(r)
+	if trace.class == requestMetadata {
+		if statusCode, ok := s.probes.get(cacheKey); ok {
+			trace.cacheHit = true
+			trace.statusCode = statusCode
+			s.logger.Info("request_id=%s probe_cache_hit method=%s path=%s status=%d",
+				trace.id, r.Method, r.URL.RequestURI(), statusCode)
+			writeProbeCacheResponse(w, statusCode)
+			return
+		}
+	}
 
-	s.upstreamMu.Lock()
-	resp, err := s.doWithRetry(r.Context(), r.Method, upstreamURL, bodyBytes, headers)
-	s.upstreamMu.Unlock()
+	release, queueWait, err := s.acquireSlot(r.Context(), trace.class)
+	trace.queueWait = queueWait
 	if err != nil {
-		s.logger.Error("Upstream request failed: %s", err)
+		trace.canceled = true
+		s.logger.Info("request_id=%s Request canceled while waiting for upstream slot: %s", trace.id, err)
+		return
+	}
+	defer release()
+
+	s.logger.Info("request_id=%s    Acquired upstream slot queue_wait_ms=%d", trace.id, trace.queueWait.Milliseconds())
+	s.logger.Info("request_id=%s    Upstream: %s", trace.id, upstreamURL)
+	resp, err := s.doWithRetry(r.Context(), r.Method, upstreamURL, bodyBytes, headers, trace)
+	if err != nil {
+		if isContextCanceled(r.Context(), err) {
+			trace.canceled = true
+			s.logger.Info("request_id=%s Client canceled request: %s", trace.id, err)
+			return
+		}
+		s.logger.Error("request_id=%s Upstream request failed: %s", trace.id, err)
 		http.Error(w, "upstream request failed after retries", http.StatusBadGateway)
 		return
 	}
+	trace.statusCode = resp.StatusCode
+	if trace.class == requestMetadata && shouldCacheProbeResponse(resp.StatusCode, resp.Header) {
+		s.probes.set(cacheKey, resp.StatusCode)
+	}
 
-	s.logger.Info("<- %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+	s.logger.Info("request_id=%s <- %d %s", trace.id, resp.StatusCode, http.StatusText(resp.StatusCode))
 	pipeResponse(w, resp)
 }
 
@@ -137,20 +230,38 @@ func (s *Server) proxyWithRetry(w http.ResponseWriter, r *http.Request) {
 // StartServers starts both OpenAI and Anthropic servers based on config.
 // ---------------------------------------------------------------------------
 
+type serverBinding struct {
+	server *Server
+	port   int
+}
+
 // StartServers starts all configured protocol servers.
 func StartServers(cfg *config.Config, log *logger.Logger) error {
 	var wg sync.WaitGroup
 	var firstErr error
 	var errMu sync.Mutex
+	var servers []*Server
+	var bindings []serverBinding
 
-	start := func(protocol string, port int) {
-		defer wg.Done()
+	addServer := func(protocol string, port int) {
+		if port <= 0 {
+			return
+		}
 		provider, ok := cfg.ActiveProvider(protocol)
 		if !ok {
 			log.Info("%s provider: (disabled)", protocol)
 			return
 		}
 		srv := NewServer(cfg, provider, log)
+		servers = append(servers, srv)
+		bindings = append(bindings, serverBinding{server: srv, port: port})
+	}
+
+	addServer("openai", cfg.Server.OpenaiPort)
+	addServer("anthropic", cfg.Server.AnthropicPort)
+
+	startServer := func(srv *Server, port int) {
+		defer wg.Done()
 		addr := fmt.Sprintf("%s:%d", cfg.Server.Host, port)
 		if err := srv.Start(addr); err != nil {
 			errMu.Lock()
@@ -161,13 +272,22 @@ func StartServers(cfg *config.Config, log *logger.Logger) error {
 		}
 	}
 
-	if port := cfg.Server.OpenaiPort; port > 0 {
+	for _, binding := range bindings {
 		wg.Add(1)
-		go start("openai", port)
+		go startServer(binding.server, binding.port)
 	}
-	if port := cfg.Server.AnthropicPort; port > 0 {
+	if cfg.Admin.Enabled {
 		wg.Add(1)
-		go start("anthropic", port)
+		go func() {
+			defer wg.Done()
+			if err := newAdminServer(cfg.Admin, servers, log).Start(); err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				errMu.Unlock()
+			}
+		}()
 	}
 
 	wg.Wait()
@@ -181,15 +301,26 @@ func StartServers(cfg *config.Config, log *logger.Logger) error {
 // doWithRetry performs an HTTP request with automatic retry on retryable status
 // codes (429, 502, 503, 504) and network errors. On the last attempt it returns
 // whatever response the server sent, even if the status is retryable.
-func (s *Server) doWithRetry(ctx context.Context, method, url string, body []byte, headers http.Header) (*http.Response, error) {
-	maxRetries := s.config.Retry.MaxRetries
+func (s *Server) doWithRetry(ctx context.Context, method, url string, body []byte, headers http.Header, trace *requestTrace) (*http.Response, error) {
 	retryInterval := time.Duration(s.config.Retry.RetryInterval) * time.Millisecond
+	maxRetries := trace.maxRetries
 
 	var lastErr error
+	nextRetryDelay := retryInterval
 	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if attempt > 0 {
-			s.logger.Info("   Retrying in %v (attempt %d/%d)...", retryInterval, attempt, maxRetries)
-			time.Sleep(retryInterval)
+			s.logger.Info("request_id=%s    Retrying in %v (attempt %d/%d)...", trace.id, nextRetryDelay, attempt, maxRetries)
+			timer := time.NewTimer(nextRetryDelay)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			}
+			nextRetryDelay = retryInterval
 		}
 
 		var bodyReader io.Reader
@@ -207,13 +338,20 @@ func (s *Server) doWithRetry(ctx context.Context, method, url string, body []byt
 			}
 		}
 
+		attemptStart := time.Now()
 		resp, err := s.client.Do(req)
 		if err != nil {
+			trace.upstreamTime += time.Since(attemptStart)
 			lastErr = err
-			s.logger.Error("Request failed: %s", err)
+			s.logger.Error("request_id=%s Request failed: %s", trace.id, err)
+			if isContextCanceled(ctx, err) {
+				return nil, err
+			}
 			reason := fmt.Sprintf("request failed: %s", err)
 			if attempt < maxRetries {
-				s.notifyRetry(attempt+1, maxRetries, retryInterval, reason)
+				trace.retries++
+				nextRetryDelay = retryInterval
+				s.notifyRetry(attempt+1, maxRetries, nextRetryDelay, reason)
 				continue
 			}
 			s.notifyFailure(maxRetries, reason)
@@ -227,7 +365,8 @@ func (s *Server) doWithRetry(ctx context.Context, method, url string, body []byt
 		// and ring the proxy terminal's bell on every request. Body-based
 		// retry/error checks don't apply to SSE either.
 		if isStreamingResponse(resp) {
-			s.logger.Info("   <- %d %s (streaming)", resp.StatusCode, http.StatusText(resp.StatusCode))
+			trace.upstreamTime += time.Since(attemptStart)
+			s.logger.Info("request_id=%s    <- %d %s (streaming)", trace.id, resp.StatusCode, http.StatusText(resp.StatusCode))
 			return resp, nil
 		}
 
@@ -240,19 +379,22 @@ func (s *Server) doWithRetry(ctx context.Context, method, url string, body []byt
 		fullBody, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		resp.Body = io.NopCloser(bytes.NewReader(fullBody))
+		trace.upstreamTime += time.Since(attemptStart)
 
 		decodedBody := decodeBody(resp.Header, fullBody)
 		bodyPreview := truncateBody(decodedBody, 200)
 
 		if isRetryable(resp.StatusCode) {
 			reason := retryableStatusReason(resp.StatusCode, bodyPreview)
+			nextRetryDelay = retryDelay(resp.Header, retryInterval)
 			if attempt >= maxRetries {
 				s.notifyFailure(maxRetries, reason)
-				s.logger.Info("   <- %d %s (body: %s)", resp.StatusCode, http.StatusText(resp.StatusCode), bodyPreview)
+				s.logger.Info("request_id=%s    <- %d %s (body: %s)", trace.id, resp.StatusCode, http.StatusText(resp.StatusCode), bodyPreview)
 				return resp, nil
 			}
-			s.logger.Info("   <- %d %s (body: %s)", resp.StatusCode, http.StatusText(resp.StatusCode), bodyPreview)
-			s.notifyRetry(attempt+1, maxRetries, retryInterval, reason)
+			s.logger.Info("request_id=%s    <- %d %s (body: %s)", trace.id, resp.StatusCode, http.StatusText(resp.StatusCode), bodyPreview)
+			trace.retries++
+			s.notifyRetry(attempt+1, maxRetries, nextRetryDelay, reason)
 			resp.Body.Close()
 			lastErr = fmt.Errorf("%s", reason)
 			continue
@@ -265,16 +407,17 @@ func (s *Server) doWithRetry(ctx context.Context, method, url string, body []byt
 				reason := fmt.Sprintf("masked 200 OK error: %s", errMsg)
 				if attempt >= maxRetries {
 					s.notifyFailure(maxRetries, reason)
-					s.logger.Info("   <- 200 OK (masked error: %s, body: %s)", truncateBody([]byte(errMsg), 200), bodyPreview)
+					s.logger.Info("request_id=%s    <- 200 OK (masked error: %s, body: %s)", trace.id, truncateBody([]byte(errMsg), 200), bodyPreview)
 					return resp, nil
 				}
-				s.logger.Info("   <- 200 OK (masked error: %s, body: %s)", truncateBody([]byte(errMsg), 200), bodyPreview)
+				s.logger.Info("request_id=%s    <- 200 OK (masked error: %s, body: %s)", trace.id, truncateBody([]byte(errMsg), 200), bodyPreview)
+				trace.retries++
 				s.notifyRetry(attempt+1, maxRetries, retryInterval, reason)
 				resp.Body.Close()
 				lastErr = fmt.Errorf("%s", reason)
 				continue
 			}
-			s.logger.Info("   <- 200 OK (body: %s)", bodyPreview)
+			s.logger.Info("request_id=%s    <- 200 OK (body: %s)", trace.id, bodyPreview)
 			return resp, nil
 		}
 
@@ -286,25 +429,223 @@ func (s *Server) doWithRetry(ctx context.Context, method, url string, body []byt
 				reason := fmt.Sprintf("retryable 400 Bad Request: %s", errMsg)
 				if attempt >= maxRetries {
 					s.notifyFailure(maxRetries, reason)
-					s.logger.Info("   <- 400 Bad Request (retryable: %s, body: %s)", truncateBody([]byte(errMsg), 200), bodyPreview)
+					s.logger.Info("request_id=%s    <- 400 Bad Request (retryable: %s, body: %s)", trace.id, truncateBody([]byte(errMsg), 200), bodyPreview)
 					return resp, nil
 				}
-				s.logger.Info("   <- 400 Bad Request (retryable: %s, body: %s)", truncateBody([]byte(errMsg), 200), bodyPreview)
+				s.logger.Info("request_id=%s    <- 400 Bad Request (retryable: %s, body: %s)", trace.id, truncateBody([]byte(errMsg), 200), bodyPreview)
+				trace.retries++
 				s.notifyRetry(attempt+1, maxRetries, retryInterval, reason)
 				resp.Body.Close()
 				lastErr = fmt.Errorf("%s", reason)
 				continue
 			}
-			s.logger.Info("   <- 400 Bad Request (body: %s)", bodyPreview)
+			s.logger.Info("request_id=%s    <- 400 Bad Request (body: %s)", trace.id, bodyPreview)
 			return resp, nil
 		}
 
 		// For all other status codes, log and return.
-		s.logger.Info("   <- %d %s (body: %s)", resp.StatusCode, http.StatusText(resp.StatusCode), bodyPreview)
+		s.logger.Info("request_id=%s    <- %d %s (body: %s)", trace.id, resp.StatusCode, http.StatusText(resp.StatusCode), bodyPreview)
 		return resp, nil
 	}
 
 	return nil, lastErr
+}
+
+func (s *Server) maxRetriesFor(r *http.Request) int {
+	maxRetries := s.config.Retry.MaxRetries
+	if r.Method == http.MethodGet && !isModelGenerationPath(r.URL.Path) && maxRetries > 1 {
+		return 1
+	}
+	return maxRetries
+}
+
+func newProbeCache(ttl time.Duration, maxEntries int) *probeCache {
+	return &probeCache{
+		ttl:        ttl,
+		maxEntries: maxEntries,
+		entries:    make(map[string]probeCacheEntry),
+	}
+}
+
+func (c *probeCache) get(key string) (int, bool) {
+	if key == "" {
+		return 0, false
+	}
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if !ok {
+		return 0, false
+	}
+	if now.After(entry.expiresAt) {
+		delete(c.entries, key)
+		return 0, false
+	}
+	return entry.statusCode, true
+}
+
+func (c *probeCache) set(key string, statusCode int) {
+	if key == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) >= c.maxEntries {
+		c.evictExpiredLocked(time.Now())
+	}
+	if len(c.entries) >= c.maxEntries {
+		for existing := range c.entries {
+			delete(c.entries, existing)
+			break
+		}
+	}
+	c.entries[key] = probeCacheEntry{
+		statusCode: statusCode,
+		expiresAt:  time.Now().Add(c.ttl),
+	}
+}
+
+func (c *probeCache) evictExpiredLocked(now time.Time) {
+	for key, entry := range c.entries {
+		if now.After(entry.expiresAt) {
+			delete(c.entries, key)
+		}
+	}
+}
+
+func (s *Server) probeCacheKey(r *http.Request) string {
+	if classifyRequest(r) != requestMetadata {
+		return ""
+	}
+	return s.provider.Name + "\x00" + r.Method + "\x00" + r.URL.Path + "\x00" + r.URL.RawQuery
+}
+
+func shouldCacheProbeResponse(statusCode int, headers http.Header) bool {
+	switch statusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+	default:
+		return false
+	}
+	if length := headers.Get("Content-Length"); length != "" {
+		var n int64
+		if _, err := fmt.Sscanf(length, "%d", &n); err == nil && n > maxProbeCacheBodySize {
+			return false
+		}
+	}
+	return true
+}
+
+func writeProbeCacheResponse(w http.ResponseWriter, statusCode int) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Encore-Cache", "negative-probe")
+	w.WriteHeader(statusCode)
+	_, _ = w.Write([]byte(`{"error":"unsupported probe endpoint"}`))
+}
+
+func isModelGenerationPath(path string) bool {
+	return strings.Contains(path, "/messages") ||
+		strings.Contains(path, "/chat/completions") ||
+		strings.Contains(path, "/completions")
+}
+
+func classifyRequest(r *http.Request) requestClass {
+	if r.Method == http.MethodGet && !isModelGenerationPath(r.URL.Path) {
+		return requestMetadata
+	}
+	return requestGeneration
+}
+
+func newProviderLimiter(provider config.ProviderConfig) providerLimiter {
+	maxGeneration := provider.MaxConcurrency
+	if maxGeneration <= 0 {
+		maxGeneration = 1
+	}
+	maxMetadata := provider.MetadataConcurrency
+	if maxMetadata <= 0 {
+		maxMetadata = 4
+	}
+	return providerLimiter{
+		generation: make(chan struct{}, maxGeneration),
+		metadata:   make(chan struct{}, maxMetadata),
+	}
+}
+
+func (s *Server) acquireSlot(ctx context.Context, class requestClass) (func(), time.Duration, error) {
+	sem := s.limiter.generation
+	if class == requestMetadata {
+		sem = s.limiter.metadata
+	}
+
+	start := time.Now()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, time.Since(start), nil
+	case <-ctx.Done():
+		return func() {}, time.Since(start), ctx.Err()
+	}
+}
+
+func (s *Server) newRequestTrace(r *http.Request) *requestTrace {
+	seq := s.requestSeq.Add(1)
+	class := classifyRequest(r)
+	return &requestTrace{
+		id:           fmt.Sprintf("%s-%d", s.provider.Protocol, seq),
+		class:        class,
+		method:       r.Method,
+		path:         r.URL.Path,
+		providerName: s.provider.Name,
+		start:        time.Now(),
+	}
+}
+
+func (s *Server) logRequestSummary(trace *requestTrace) {
+	status := "-"
+	if trace.statusCode > 0 {
+		status = fmt.Sprintf("%d", trace.statusCode)
+	}
+	s.logger.Info(
+		"request_id=%s done class=%s method=%s path=%s provider=%s model=%s status=%s duration_ms=%d queue_wait_ms=%d upstream_ms=%d retries=%d max_retries=%d canceled=%t cache_hit=%t",
+		trace.id,
+		trace.class,
+		trace.method,
+		trace.path,
+		trace.providerName,
+		trace.model,
+		status,
+		time.Since(trace.start).Milliseconds(),
+		trace.queueWait.Milliseconds(),
+		trace.upstreamTime.Milliseconds(),
+		trace.retries,
+		trace.maxRetries,
+		trace.canceled,
+		trace.cacheHit,
+	)
+}
+
+func extractRequestModel(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(body, &obj) != nil {
+		return ""
+	}
+	raw, ok := obj["model"]
+	if !ok {
+		return ""
+	}
+	var model string
+	if json.Unmarshal(raw, &model) != nil {
+		return ""
+	}
+	return model
+}
+
+func isContextCanceled(ctx context.Context, err error) bool {
+	return ctx.Err() != nil ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
 }
 
 // ---------------------------------------------------------------------------
@@ -407,7 +748,9 @@ func pipeResponse(w http.ResponseWriter, resp *http.Response) {
 		for {
 			n, err := resp.Body.Read(buf)
 			if n > 0 {
-				w.Write(buf[:n])
+				if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+					return
+				}
 				flusher.Flush()
 			}
 			if err != nil {
@@ -437,6 +780,23 @@ func retryableStatusReason(statusCode int, bodyPreview string) string {
 		return reason
 	}
 	return fmt.Sprintf("%s: %s", reason, bodyPreview)
+}
+
+func retryDelay(headers http.Header, fallback time.Duration) time.Duration {
+	value := strings.TrimSpace(headers.Get("Retry-After"))
+	if value == "" {
+		return fallback
+	}
+	if seconds, err := time.ParseDuration(value + "s"); err == nil && seconds > 0 {
+		return seconds
+	}
+	if retryAt, err := http.ParseTime(value); err == nil {
+		delay := time.Until(retryAt)
+		if delay > 0 {
+			return delay
+		}
+	}
+	return fallback
 }
 
 // truncateBody returns the body as a string, truncated to maxLen bytes with

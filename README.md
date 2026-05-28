@@ -107,7 +107,7 @@ Remove the API key from your app — Encore injects it automatically.
 ## Features
 
 - **Smart retry** — Handles 429, 502, 503, 504, network errors, and even [masked errors](#masked-error-detection) (NVIDIA NIM returning errors inside HTTP 200)
-- **Serialized retries** — Upstream calls are serialized per provider, so concurrent clients can never compound a per-minute rate limit by retrying in parallel
+- **Concurrency-limited retries** — Generation and metadata calls use separate per-provider concurrency limits, so model probes cannot block completions and retry storms stay contained
 - **Dual-port** — Separate OpenAI (`openaiPort`) and Anthropic (`anthropicPort`) servers. Each port is bound to one protocol, no path guessing needed.
 - **Custom model list** — Override the `/v1/models` response per provider with a local JSON file, so your clients see exactly the models you want
 - **Model name override** — Force all requests to use a specific model name by overriding the `model` field in every request body
@@ -141,13 +141,18 @@ When a request is retried or finally fails after all retries, Encore writes an i
 
 ## Configuration Reference
 
-Provider fields (`name`, `protocol`, `baseUrl`, `apiKey`) are required. `models` and `anthropicPort` are optional. Encore validates strictly and tells you exactly what's missing.
+Provider fields (`name`, `protocol`, `baseUrl`, `apiKey`) are required. `models`, `maxConcurrency`, `metadataConcurrency`, and `anthropicPort` are optional. Encore validates strictly and tells you exactly what's missing.
 
 | Field | Description |
 |---|---|
 | `server.host` | Listen address (e.g. `127.0.0.1`) |
 | `server.openaiPort` | OpenAI-protocol listen port (e.g. `9090`) |
 | `server.anthropicPort` | Anthropic-protocol listen port (e.g. `9091`). `0` = disabled |
+| `admin.enabled` | Enable the local admin metrics API. Default `true` |
+| `admin.host` | Admin API listen address. Keep this on `127.0.0.1` unless you add external auth |
+| `admin.port` | Admin API listen port. Default `9092` |
+| `admin.recentRequests` | Max recent request records returned by `/admin/api/requests/recent` |
+| `admin.metricsWindowSeconds` | Metrics window label for dashboard/API consumers |
 | `log.consoleLevel` | Console log level: `verbose` / `debug` / `info` / `error` |
 | `log.fileLevel` | File log level (logs to `~/Library/Logs/encore/`) |
 | `retry.maxRetries` | Max retry attempts per request |
@@ -160,6 +165,20 @@ Provider fields (`name`, `protocol`, `baseUrl`, `apiKey`) are required. `models`
 | `providers.*.apiKey` | Upstream API key |
 | `providers.*.models` | (Optional) Custom model list JSON filename in config dir |
 | `providers.*.overrideModel` | (Optional) Force all requests to use this model name, overriding the client's `model` field |
+| `providers.*.maxConcurrency` | (Optional) Generation request concurrency, default `1` |
+| `providers.*.metadataConcurrency` | (Optional) Metadata/probe request concurrency, default `4` |
+
+## Metrics API
+
+When `admin.enabled` is true, Encore exposes a local JSON API:
+
+| Endpoint | Description |
+|---|---|
+| `GET http://127.0.0.1:9092/admin/api/health` | Admin API health and active providers |
+| `GET http://127.0.0.1:9092/admin/api/metrics` | Totals/rates/percentiles and provider/model snapshots, all scoped to `admin.metricsWindowSeconds` |
+| `GET http://127.0.0.1:9092/admin/api/requests/recent?limit=20` | Recent request records (capped server-side at `admin.recentRequests`) |
+| `GET http://127.0.0.1:9092/admin/api/providers` | Lifetime provider stats and live limiter inflight/capacity |
+| `GET http://127.0.0.1:9092/admin/api/models` | Lifetime model stats |
 
 ## Tested With
 

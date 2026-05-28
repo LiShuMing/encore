@@ -86,11 +86,11 @@ All other HTTP status codes are passed through to the client immediately.
 
 When a retryable condition is encountered, the proxy sleeps for `retryInterval` milliseconds and then replays the exact same request. After `maxRetries` consecutive failures, the last error or status code is returned to the client.
 
-#### Serialized Upstream Calls
+#### Concurrency-Limited Upstream Calls
 
-Upstream rate limits are typically per-minute quotas. If multiple in-flight requests all hit a 429 simultaneously and retry in parallel, they compound the problem instead of recovering from it. To prevent this, each `Server` holds a per-provider mutex (`upstreamMu`) that serializes upstream calls: at most one request is in-flight to a given provider at any time, in FIFO order. The lock is acquired before `doWithRetry` and held across all retry attempts (including the `retryInterval` sleeps) so that a single request fully completes its retry budget before the next one begins. The lock is released as soon as the upstream returns a final response — for streaming (SSE) responses, that means as soon as the response headers arrive, so streaming bodies do not block subsequent requests.
+Upstream rate limits are typically per-minute quotas. If multiple in-flight generation requests all hit a 429 simultaneously and retry in parallel, they compound the problem instead of recovering from it. Encore therefore limits concurrency per provider with separate semaphores for generation and metadata/probe traffic. Generation requests default to `maxConcurrency = 1`; metadata/probe GET requests default to `metadataConcurrency = 4` and use a reduced retry budget so model probes cannot block `/v1/messages`. A slot is held across `doWithRetry`, including retry sleeps, and released as soon as a final upstream response is returned. For streaming (SSE), that means as soon as response headers arrive, so stream delivery does not block subsequent requests.
 
-The two protocol servers (OpenAI and Anthropic) are independent `Server` instances and therefore have independent locks; they do not block each other.
+The two protocol servers (OpenAI and Anthropic) are independent `Server` instances and therefore have independent limiters; they do not block each other.
 
 #### Masked-Error Detection (NVIDIA NIM workaround)
 

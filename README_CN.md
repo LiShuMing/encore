@@ -107,7 +107,7 @@ encore start
 ## 特性
 
 - **智能重试** —— 处理 429、502、503、504、网络错误，甚至[伪装错误](#伪装错误检测)（NVIDIA NIM 在 HTTP 200 里返回错误信息）
-- **串行化重试** —— 每个 provider 的上游调用按 FIFO 串行执行，多个客户端并发时不会同时重试，避免叠加触发每分钟配额限流
+- **并发受控重试** —— generation 与 metadata/probe 请求使用独立的 provider 并发限制，模型探测不会阻塞正文补全，重试风暴也会被限制住
 - **双端口架构** —— OpenAI 和 Anthropic 各自独立端口，每个端口绑定一个协议，无需路径判断
 - **自定义模型列表** —— 每个 provider 可配置本地 JSON 模型文件，客户端看到的模型由你决定
 - **模型名称覆盖** —— 强制所有请求使用指定的模型名称，覆盖客户端请求体中的 `model` 字段
@@ -141,13 +141,18 @@ Encore 会检查短小的非流式 200 响应体，识别已知错误模式：`r
 
 ## 配置参考
 
-Provider 字段（`name`、`protocol`、`baseUrl`、`apiKey`）为必填。`models` 和 `anthropicPort` 为可选。Encore 执行严格校验，缺什么会明确告诉你。
+Provider 字段（`name`、`protocol`、`baseUrl`、`apiKey`）为必填。`models`、`maxConcurrency`、`metadataConcurrency` 和 `anthropicPort` 为可选。Encore 执行严格校验，缺什么会明确告诉你。
 
 | 字段 | 说明 |
 |---|---|
 | `server.host` | 监听地址（如 `127.0.0.1`） |
 | `server.openaiPort` | OpenAI 协议监听端口（如 `9090`） |
 | `server.anthropicPort` | Anthropic 协议监听端口（如 `9091`）。`0` = 禁用 |
+| `admin.enabled` | 启用本地 admin metrics API。默认 `true` |
+| `admin.host` | Admin API 监听地址。除非额外加认证，否则建议保持 `127.0.0.1` |
+| `admin.port` | Admin API 监听端口。默认 `9092` |
+| `admin.recentRequests` | `/admin/api/requests/recent` 返回的最近请求记录上限 |
+| `admin.metricsWindowSeconds` | 提供给 dashboard/API 消费方使用的 metrics 窗口标签 |
 | `log.consoleLevel` | 控制台日志级别：`verbose` / `debug` / `info` / `error` |
 | `log.fileLevel` | 文件日志级别（日志写入 `~/Library/Logs/encore/`） |
 | `retry.maxRetries` | 单个请求最大重试次数 |
@@ -160,6 +165,20 @@ Provider 字段（`name`、`protocol`、`baseUrl`、`apiKey`）为必填。`mode
 | `providers.*.apiKey` | 上游 API Key |
 | `providers.*.models` | （可选）自定义模型列表 JSON 文件名，存放于配置目录 |
 | `providers.*.overrideModel` | （可选）强制所有请求使用此模型名称，覆盖客户端的 `model` 字段 |
+| `providers.*.maxConcurrency` | （可选）正文生成请求并发数，默认 `1` |
+| `providers.*.metadataConcurrency` | （可选）metadata/probe 请求并发数，默认 `4` |
+
+## Metrics API
+
+当 `admin.enabled` 为 true 时，Encore 会暴露本地 JSON API：
+
+| Endpoint | 说明 |
+|---|---|
+| `GET http://127.0.0.1:9092/admin/api/health` | Admin API 健康状态和已激活 provider |
+| `GET http://127.0.0.1:9092/admin/api/metrics` | 总量/比例/分位以及 provider/model 快照，统一按 `admin.metricsWindowSeconds` 窗口聚合 |
+| `GET http://127.0.0.1:9092/admin/api/requests/recent?limit=20` | 最近请求记录（服务端按 `admin.recentRequests` 上限截断） |
+| `GET http://127.0.0.1:9092/admin/api/providers` | Provider 累积指标，并附带实时 limiter inflight/capacity |
+| `GET http://127.0.0.1:9092/admin/api/models` | Model 累积指标 |
 
 ## 已测试平台
 

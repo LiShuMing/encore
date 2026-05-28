@@ -5,6 +5,14 @@
     "anthropicPort": 9091
   },
 
+  "admin": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 9092,
+    "recentRequests": 500,
+    "metricsWindowSeconds": 900
+  },
+
   "log": {
     "consoleLevel": "info",
     "fileLevel": "debug"
@@ -27,7 +35,9 @@
       "baseUrl": "https://integrate.api.nvidia.com/v1",
       "apiKey": "nvapi-xxxxxxxxxxxx",
       "models": "models_openai.json",
-      "overrideModel": ""
+      "overrideModel": "",
+      "maxConcurrency": 1,
+      "metadataConcurrency": 4
     }
   }
 }

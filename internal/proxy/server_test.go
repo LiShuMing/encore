@@ -3,11 +3,15 @@ package proxy
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/jianzhoujz/encore/internal/config"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -130,6 +134,203 @@ func TestRetryableStatusReasonIncludesStatusAndBody(t *testing.T) {
 	want := `HTTP 429 Too Many Requests: {"error":"too many requests"}`
 	if got != want {
 		t.Fatalf("expected %q, got %q", want, got)
+	}
+}
+
+func TestClassifyRequest(t *testing.T) {
+	tests := []struct {
+		method string
+		path   string
+		want   requestClass
+	}{
+		{http.MethodPost, "/v1/messages", requestGeneration},
+		{http.MethodPost, "/v1/chat/completions", requestGeneration},
+		{http.MethodGet, "/v1/models", requestMetadata},
+		{http.MethodGet, "/api/tags", requestMetadata},
+	}
+
+	for _, tt := range tests {
+		req := httptest.NewRequest(tt.method, tt.path, nil)
+		if got := classifyRequest(req); got != tt.want {
+			t.Fatalf("classifyRequest(%s %s) = %s, want %s", tt.method, tt.path, got, tt.want)
+		}
+	}
+}
+
+func TestAcquireSlotSerializesGenerationAtConcurrencyOne(t *testing.T) {
+	srv := &Server{limiter: newProviderLimiter(config.ProviderConfig{MaxConcurrency: 1, MetadataConcurrency: 4})}
+
+	release1, _, err := srv.acquireSlot(context.Background(), requestGeneration)
+	if err != nil {
+		t.Fatalf("first acquire: %v", err)
+	}
+
+	// Second generation acquire must block until release1 runs.
+	type result struct {
+		queue time.Duration
+		err   error
+		release func()
+	}
+	resultCh := make(chan result, 1)
+	go func() {
+		release2, queue, err := srv.acquireSlot(context.Background(), requestGeneration)
+		resultCh <- result{queue: queue, err: err, release: release2}
+	}()
+
+	select {
+	case <-resultCh:
+		t.Fatal("second generation acquire returned before slot was released")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	release1()
+	select {
+	case r := <-resultCh:
+		if r.err != nil {
+			t.Fatalf("second acquire after release: %v", r.err)
+		}
+		if r.queue < 15*time.Millisecond {
+			t.Fatalf("expected queue wait >= ~20ms, got %v", r.queue)
+		}
+		r.release()
+	case <-time.After(time.Second):
+		t.Fatal("second generation acquire never returned")
+	}
+}
+
+func TestAcquireSlotMetadataDoesNotBlockGeneration(t *testing.T) {
+	srv := &Server{limiter: newProviderLimiter(config.ProviderConfig{MaxConcurrency: 1, MetadataConcurrency: 1})}
+
+	releaseMeta, _, err := srv.acquireSlot(context.Background(), requestMetadata)
+	if err != nil {
+		t.Fatalf("metadata acquire: %v", err)
+	}
+	defer releaseMeta()
+
+	// Generation acquire should succeed immediately even though metadata is held.
+	releaseGen, queue, err := srv.acquireSlot(context.Background(), requestGeneration)
+	if err != nil {
+		t.Fatalf("generation acquire while metadata held: %v", err)
+	}
+	if queue > 5*time.Millisecond {
+		t.Fatalf("generation queue wait should be ~0, got %v", queue)
+	}
+	releaseGen()
+}
+
+func TestAcquireSlotCancelsOnContextDone(t *testing.T) {
+	srv := &Server{limiter: newProviderLimiter(config.ProviderConfig{MaxConcurrency: 1, MetadataConcurrency: 1})}
+
+	release, _, err := srv.acquireSlot(context.Background(), requestGeneration)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	defer release()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := srv.acquireSlot(ctx, requestGeneration); err == nil {
+		t.Fatal("expected context cancellation error")
+	}
+}
+
+func TestMaxRetriesForReducesMetadataBudget(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Retry.MaxRetries = 5
+	srv := &Server{config: cfg}
+
+	cases := []struct {
+		method string
+		path   string
+		want   int
+	}{
+		{http.MethodGet, "/v1/models", 1},
+		{http.MethodGet, "/api/tags", 1},
+		{http.MethodPost, "/v1/messages", 5},
+		{http.MethodPost, "/v1/chat/completions", 5},
+		{http.MethodGet, "/v1/messages", 5}, // generation path even via GET keeps full budget
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		if got := srv.maxRetriesFor(req); got != tc.want {
+			t.Fatalf("maxRetriesFor(%s %s) = %d, want %d", tc.method, tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestProbeCacheEvictsAtMaxEntries(t *testing.T) {
+	cache := newProbeCache(time.Hour, 2)
+	cache.set("a", http.StatusNotFound)
+	cache.set("b", http.StatusNotFound)
+	cache.set("c", http.StatusNotFound) // forces eviction of a or b
+
+	if len(cache.entries) > 2 {
+		t.Fatalf("cache should be capped at 2 entries, got %d", len(cache.entries))
+	}
+	if _, ok := cache.get("c"); !ok {
+		t.Fatal("most recently set key should be retained")
+	}
+}
+
+func TestProviderLimiterDefaultsAndOverrides(t *testing.T) {
+	defaultLimiter := newProviderLimiter(config.ProviderConfig{})
+	if got := cap(defaultLimiter.generation); got != 1 {
+		t.Fatalf("default generation concurrency = %d, want 1", got)
+	}
+	if got := cap(defaultLimiter.metadata); got != 4 {
+		t.Fatalf("default metadata concurrency = %d, want 4", got)
+	}
+
+	customLimiter := newProviderLimiter(config.ProviderConfig{
+		MaxConcurrency:      3,
+		MetadataConcurrency: 7,
+	})
+	if got := cap(customLimiter.generation); got != 3 {
+		t.Fatalf("custom generation concurrency = %d, want 3", got)
+	}
+	if got := cap(customLimiter.metadata); got != 7 {
+		t.Fatalf("custom metadata concurrency = %d, want 7", got)
+	}
+}
+
+func TestRetryDelayUsesRetryAfterSeconds(t *testing.T) {
+	headers := http.Header{"Retry-After": []string{"2"}}
+	if got := retryDelay(headers, 100*time.Millisecond); got != 2*time.Second {
+		t.Fatalf("retryDelay = %v, want 2s", got)
+	}
+}
+
+func TestExtractRequestModel(t *testing.T) {
+	got := extractRequestModel([]byte(`{"model":"pai/glm-5","messages":[]}`))
+	if got != "pai/glm-5" {
+		t.Fatalf("extractRequestModel = %q", got)
+	}
+}
+
+func TestProbeCacheStoresAndExpires(t *testing.T) {
+	cache := newProbeCache(10*time.Millisecond, 2)
+	cache.set("provider\x00GET\x00/models\x00", http.StatusNotFound)
+
+	got, ok := cache.get("provider\x00GET\x00/models\x00")
+	if !ok || got != http.StatusNotFound {
+		t.Fatalf("expected cache hit 404, got status=%d ok=%t", got, ok)
+	}
+
+	time.Sleep(20 * time.Millisecond)
+	if _, ok := cache.get("provider\x00GET\x00/models\x00"); ok {
+		t.Fatal("expected expired cache entry to miss")
+	}
+}
+
+func TestShouldCacheProbeResponse(t *testing.T) {
+	if !shouldCacheProbeResponse(http.StatusNotFound, http.Header{}) {
+		t.Fatal("expected 404 probe response to be cacheable")
+	}
+	if shouldCacheProbeResponse(http.StatusTooManyRequests, http.Header{}) {
+		t.Fatal("expected 429 probe response not to be cacheable")
+	}
+	if shouldCacheProbeResponse(http.StatusNotFound, http.Header{"Content-Length": []string{"8192"}}) {
+		t.Fatal("expected large 404 response not to be cacheable")
 	}
 }
 
