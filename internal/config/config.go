@@ -3,6 +3,8 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -110,6 +112,7 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("failed to parse config: %w", err)
 	}
 	applyConfigDefaults(&cfg)
+	applyEnvOverrides(&cfg)
 
 	// Phase 3: semantic validation on parsed values.
 	if errs := validateConfig(&cfg); len(errs) > 0 {
@@ -117,6 +120,102 @@ func Load() (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+// applyEnvOverrides lets environment variables override config values.
+// This allows changing API keys / base URLs without editing config.json.
+//
+// Source priority (highest to lowest):
+//  1. Process environment variables (e.g. export ANTHROPIC_AUTH_TOKEN=...)
+//  2. ~/.claude/settings.json → env section (Claude Code's config)
+//  3. config.json values (already loaded into cfg)
+//
+// Recognised keys:
+//   - ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY: overrides apiKey + baseUrl for anthropic providers
+//   - ANTHROPIC_BASE_URL:                      overrides baseUrl for anthropic providers
+//   - OPENAI_API_KEY:                           overrides apiKey for openai providers
+func applyEnvOverrides(cfg *Config) {
+	env := loadClaudeSettingsEnv()
+
+	applyAnthropicOverrides(cfg, env)
+	applyOpenAIOverrides(cfg, env)
+}
+
+// loadClaudeSettingsEnv reads the "env" section from ~/.claude/settings.json.
+// Returns nil if the file does not exist or has no env section.
+func loadClaudeSettingsEnv() map[string]string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
+	if err != nil {
+		return nil
+	}
+	var raw struct {
+		Env map[string]string `json:"env"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil
+	}
+	return raw.Env
+}
+
+// envOrProcess returns the value for key, checking process env first, then
+// the settings.json env map.
+func envOrProcess(key string, settingsEnv map[string]string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	if settingsEnv != nil {
+		return settingsEnv[key]
+	}
+	return ""
+}
+
+func applyAnthropicOverrides(cfg *Config, settingsEnv map[string]string) {
+	token := envOrProcess("ANTHROPIC_AUTH_TOKEN", settingsEnv)
+	if token == "" {
+		token = envOrProcess("ANTHROPIC_API_KEY", settingsEnv)
+	}
+	baseURL := envOrProcess("ANTHROPIC_BASE_URL", settingsEnv)
+
+	if token == "" && baseURL == "" {
+		return
+	}
+	for key, p := range cfg.Providers {
+		if p.Protocol != "anthropic" {
+			continue
+		}
+		if token != "" {
+			p.APIKey = token
+		}
+		if baseURL != "" {
+			p.BaseURL = baseURL
+		}
+		cfg.Providers[key] = p
+	}
+}
+
+func applyOpenAIOverrides(cfg *Config, settingsEnv map[string]string) {
+	key := envOrProcess("OPENAI_API_KEY", settingsEnv)
+	baseURL := envOrProcess("OPENAI_BASE_URL", settingsEnv)
+
+	if key == "" && baseURL == "" {
+		return
+	}
+	for k, p := range cfg.Providers {
+		if p.Protocol != "openai" {
+			continue
+		}
+		if key != "" {
+			p.APIKey = key
+		}
+		if baseURL != "" {
+			p.BaseURL = baseURL
+		}
+		cfg.Providers[k] = p
+	}
 }
 
 func defaultConfig() Config {
@@ -317,7 +416,58 @@ func validateConfig(cfg *Config) []string {
 		if p.MetadataConcurrency < 0 {
 			errors = append(errors, fmt.Sprintf("%s.metadataConcurrency must be zero or positive", prefix))
 		}
+		if isLoopbackURL(p.BaseURL, cfg.Server) {
+			errors = append(errors, fmt.Sprintf("%s.baseUrl (%s) points to this proxy's own listen address — this would cause an infinite request loop (check ANTHROPIC_BASE_URL / OPENAI_BASE_URL env vars)", prefix, p.BaseURL))
+		}
 	}
 
 	return errors
+}
+
+// isLoopbackURL checks whether a provider baseUrl points to one of this
+// proxy's own listen addresses, which would create an infinite request loop.
+func isLoopbackURL(baseURL string, srv ServerConfig) bool {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	port := u.Port()
+
+	ip := net.ParseIP(host)
+	if ip == nil {
+		if addrs, err := net.LookupHost(host); err == nil {
+			for _, a := range addrs {
+				if ip = net.ParseIP(a); ip != nil && ip.IsLoopback() {
+					break
+				}
+				ip = nil
+			}
+		}
+	}
+	if ip == nil || !ip.IsLoopback() {
+		return false
+	}
+
+	var targetPort int
+	if port != "" {
+		if _, err := fmt.Sscanf(port, "%d", &targetPort); err != nil {
+			return false
+		}
+	} else {
+		switch u.Scheme {
+		case "http":
+			targetPort = 80
+		case "https":
+			targetPort = 443
+		}
+	}
+
+	if srv.OpenaiPort != 0 && targetPort == srv.OpenaiPort {
+		return true
+	}
+	if srv.AnthropicPort != 0 && targetPort == srv.AnthropicPort {
+		return true
+	}
+	return false
 }
